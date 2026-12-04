@@ -1,1 +1,2 @@
-
+The M5 Cardputer Zero is a wonderful size for daily carry, but a miserable size for use.  Desktop mode makes use a little bit easier for UX, but places an overhead tax on an already minuscule amount of system memory.  Additionally, apps that come out may rely on Desktop mode for use.  Headless mode helps reclaim some of that overhead by offloading graphical components of the OS. \
+This tool - sessionmode - will change the Cardputer Zero from Desktop mode to Headless mode or Headless mode to Desktop mode on the next reboot.
