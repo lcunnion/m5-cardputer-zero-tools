@@ -1,1 +1,164 @@
+#!/usr/bin/python3 -I
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
 
+PROGRAM = "/usr/local/bin/sessionmode"
+BOOT = Path("/boot/firmware/config.txt")
+KEYMAP = "/usr/share/keymaps/tca8418_keypad_m5stack_keymap.map"
+LAUNCHER = "APPLaunch.service"
+MODES = ("desktop", "headless", "terminal")
+MARK = b"# sessionmode managed"
+os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def run(*args):
+    subprocess.run(args, check=True)
+
+
+def block(mode):
+    return (
+        b"\n" + MARK + b" " + mode.encode()
+        + b"\n[all]\ngpu_mem=16\ngpu_mem_512=16\n# end sessionmode\n"
+    )
+
+
+def settings():
+    data = BOOT.read_bytes()
+    for mode in ("headless", "terminal"):
+        suffix = block(mode)
+        if data.endswith(suffix) and data.count(MARK) == 1:
+            return data[:-len(suffix)], mode
+    if MARK in data:
+        raise ValueError("The managed block in config.txt was edited or moved.")
+    return data, None
+
+
+def save_mode(mode):
+    base, old = settings()
+    if mode != "desktop":
+        for name in ("start_cd.elf", "fixup_cd.dat"):
+            if not (BOOT.parent / name).is_file():
+                raise ValueError(f"Missing reduced firmware: {name}")
+
+    if old == mode or (old is None and mode == "desktop"):
+        return
+
+    wanted = base if mode == "desktop" else base + block(mode)
+    with tempfile.NamedTemporaryFile(dir=BOOT.parent, delete=False) as tmp:
+        staging = Path(tmp.name)
+        try:
+            tmp.write(wanted)
+            tmp.flush()
+            os.fchmod(tmp.fileno(), BOOT.stat().st_mode & 0o777)
+            os.fsync(tmp.fileno())
+            tmp.close()
+            staging.replace(BOOT)
+            os.sync()
+        finally:
+            staging.unlink(missing_ok=True)
+
+
+def lcd_number():
+    fb = Path("/dev/fb_lcd").resolve()
+    if not fb.is_char_device() or not re.fullmatch(r"/dev/fb[0-9]+", str(fb)):
+        raise ValueError("Cannot identify the built-in LCD through /dev/fb_lcd.")
+    if not Path(KEYMAP).is_file() or not Path("/dev/tty2").is_char_device():
+        raise ValueError("Missing factory keyboard map or /dev/tty2.")
+    for tool in ("con2fbmap", "loadkeys", "chvt"):
+        if not shutil.which(tool):
+            raise ValueError(f"Missing command: {tool}")
+    return fb.name[2:]
+
+
+def start_console():
+    for _ in range(30):
+        if Path("/dev/fb_lcd").is_char_device():
+            break
+        time.sleep(1)
+
+    number = lcd_number()
+    run("con2fbmap", "2", number)
+    run("loadkeys", "-C", "/dev/tty2", KEYMAP)
+    run("systemctl", "--no-block", "start", "getty@tty2.service")
+    run("chvt", "2")
+
+    blank = Path(f"/sys/class/graphics/fb{number}/blank")
+    if blank.exists():
+        blank.write_text("0\n")
+
+
+def main():
+    args = sys.argv[1:]
+
+    # Entry points used by systemd and by the privileged boot-file writer.
+    if args == ["--allow-launcher"]:
+        return int(settings()[1] is not None)
+    if args == ["--start-console"] and os.geteuid() == 0:
+        if settings()[1] == "terminal":
+            start_console()
+        return 0
+    if len(args) == 2 and args[0] == "--save" and os.geteuid() == 0:
+        if args[1] not in MODES:
+            raise ValueError("Unknown mode.")
+        save_mode(args[1])
+        return 0
+
+    parser = argparse.ArgumentParser(
+        description="Choose the next CardputerZero boot mode."
+    )
+    parser.add_argument("mode", choices=MODES, nargs="?")
+    parser.add_argument("-r", action="store_true", help="reboot after setting the mode")
+    parser.add_argument("--status", action="store_true", help="show the configured mode")
+    opts = parser.parse_args()
+
+    if opts.status == bool(opts.mode) or (opts.status and opts.r):
+        parser.error("Use one mode with optional -r, or --status alone.")
+    if os.getuid() != 1000:
+        raise ValueError("Run as the main CardputerZero user, without sudo.")
+
+    lockfile = Path(os.environ["XDG_RUNTIME_DIR"]) / "sessionmode.lock"
+    with lockfile.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result = subprocess.run(
+            ["systemctl", "--user", "is-enabled", LAUNCHER],
+            text=True, stdout=subprocess.PIPE,
+        )
+        state = result.stdout.strip()
+        if state not in ("enabled", "masked", "disabled"):
+            raise ValueError(f"Unexpected APPLaunch state: {state}")
+
+        _, saved = settings()
+        if opts.status:
+            current = saved or ("desktop" if state == "enabled" else "headless")
+            print("Configured boot mode:", current)
+            return 0
+
+        if opts.mode == "terminal":
+            lcd_number()
+
+        # Earlier versions of sessionmode masked the launcher in headless mode.
+        if opts.mode == "desktop" and state != "enabled":
+            if state == "masked":
+                run("systemctl", "--user", "unmask", LAUNCHER)
+            run("systemctl", "--user", "enable", LAUNCHER)
+
+        run("sudo", PROGRAM, "--save", opts.mode)
+        print("Next boot:", opts.mode, flush=True)
+        if opts.r:
+            run("sudo", "systemctl", "reboot")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"sessionmode: {exc}")
